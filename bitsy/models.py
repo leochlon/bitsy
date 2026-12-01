@@ -164,7 +164,15 @@ class Local:
     def copy(self):
         m = copy.copy(self)
         m.lm, m._opt = copy.deepcopy(self.lm), None
-        m.__dict__.pop('written', None)
+        for k in ('written', '_W0', '_dW_total', '_keep_grams'):
+            m.__dict__.pop(k, None)  # self's records; gram keys carry id(self.lm), so none would hit for the copy
+        if self.__dict__.get('_hooks'):
+            from .c2w import fold
+            mods = dict(m.lm.named_modules())
+            for name, h in self._hooks.items():
+                mods[name]._forward_hooks.pop(h.id, None)  # deepcopied hooks still read self's changes
+            m._hooks = {}
+            fold(m, keep=False)
         return m
 
     def _ctx(self, ctx, room, spans=False):
@@ -480,7 +488,8 @@ class Local:
                 h.remove()
         return [[g[r, s:len(x)].float() for g in seen] for r, (x, s) in enumerate(zip(rows, starts))]
 
-    def compile(self, jobs, keep, epochs=1, only=None, rank=None, weight=3.0, ridge=1e-4, batch=8):
+    def compile(self, jobs, keep, epochs=1, only=None, rank=None, weight=3.0, ridge=1e-4, batch=8, copy=True,
+                neurons=None, rows='all', first_epoch='stream'):
         """Put a context into the weights without gradients. jobs: (context, queries) as in sweep(), or
         (context, queries, kept), where kept is the part of the context, such as its first units, that stays in the
         prompt: it is read in both readings, so only the rest goes into the weights. Each query is read with its context
@@ -499,75 +508,10 @@ class Local:
         and each change's norm relative to its weights; this one is unchanged. Score it like a fine-tune, on queries
         the solve did not see: bakeoff.score(compiled, kept or [], queries) against bakeoff.score(self, context,
         queries), and other text against this model."""
-        T = self.T
-        keep = list(keep) if _is_units(keep) else [keep]
-        if epochs < 1 or weight <= 0 or ridge <= 0 or batch < 1 or (rank is not None and rank < 1):
-            raise ValueError('need epochs >= 1, weight > 0, ridge > 0, batch >= 1 and rank >= 1')
-        m = self.copy()
-        sites, orig, new = m._mlp_outputs(only), dict(self.lm.named_modules()), dict(m.lm.named_modules())
-        if not sites:
-            raise ValueError("compile writes MLP output projections: select some, e.g. only=block('mlp', range(8, 16))")
-        scaled = getattr(self.lm.config, 'residual_multiplier', 1.0) not in (None, 1, 1.0)
-        normed = any(n.startswith(blk + '.') and ('post_feedforward' in n or 'post_mlp' in n)
-                     for n in new for _, blk, _, _ in sites)
-        if scaled or normed:
-            raise ValueError('compile needs blocks that add the MLP output to the residual unchanged; this model '
-                             'normalises or scales it first')
-
-        with_ids, with_at, wo_ids, wo_at = [], [], [], []
-        for job in jobs:
-            context, qs = job[0], [self._split(q) for q in job[1]]
-            if not qs:
-                continue
-            kept = job[2] if len(job) > 2 else None
-            room = self.window - max(len(c) + len(a) for c, a in qs)
-            a, b = self._ctx(context, room), self._ctx(kept, room)
-            for cue, ans in qs:
-                with_ids.append(a + cue + ans)
-                with_at.append(len(a))
-                wo_ids.append(b + cue + ans)
-                wo_at.append(len(b))
-        if not with_ids:
-            raise ValueError('need at least one query')
-        keep_ids = [[self.bos] + self.enc(t)[:self.window - 1] for t in keep]
-        if all(len(x) < 2 for x in keep_ids):
-            raise ValueError('keep is required: without it nothing holds ordinary text in place')
-        ones = [1] * len(keep_ids)
-
-        changes, applied = {}, None
-        for epoch in range(epochs):
-            for i, (_, blk, name, mod) in enumerate(sites):
-                part = 1.0 / (len(sites) - i) if epoch == 0 else 1.0
-                d_out, d_in = mod.weight.shape[::-1] if type(mod).__name__ == 'Conv1D' else mod.weight.shape
-                G = T.zeros(d_in, d_in, dtype=T.float64, device=self.device)
-                B = T.zeros(d_out, d_in, dtype=T.float64, device=self.device)
-                for target, t_at, current, c_at, wt, p in ((with_ids, with_at, wo_ids, wo_at, weight, part),
-                                                           (keep_ids, ones, keep_ids, ones, 1.0, 1.0)):
-                    for s in range(0, len(target), batch):
-                        goal = self._read(target[s:s + batch], t_at[s:s + batch], [(orig[blk], 'out')], orig[blk])
-                        now = m._read(current[s:s + batch], c_at[s:s + batch], [(mod, 'in'), (new[blk], 'out')],
-                                      new[blk])
-                        for (h_t,), (k, h_c) in zip(goal, now):
-                            k = k.double()
-                            G.addmm_(k.T, k, alpha=wt)
-                            B.addmm_(((h_t - h_c).double() * p).T, k, alpha=wt)
-                A = G.clone()
-                A.diagonal().add_(ridge * float(G.diagonal().mean()))
-                dW = T.cholesky_solve(B.T, T.linalg.cholesky(A)).T
-                if name in changes:
-                    dW += changes[name].double()
-                if rank is not None and rank < min(dW.shape):
-                    U = T.linalg.eigh(dW @ G @ dW.T)[1][:, -rank:]
-                    dW, applied = U @ (U.T @ dW), rank
-                changes[name] = dW.float()
-                with T.no_grad():
-                    W0 = orig[name].weight
-                    mod.weight.copy_((W0.double() + (dW.T if type(mod).__name__ == 'Conv1D' else dW)).to(W0.dtype))
-
-        size = {name: orig[name].weight.detach().double().norm() for name in changes}
-        m.written = dict(projections=[name for _, _, name, _ in sites], rank=applied,
-                         relative={name: float(d.double().norm() / size[name]) for name, d in changes.items()})
-        return m
+        from .c2w import compile as _streamed, fold
+        c = _streamed(self.copy() if copy else self, jobs, keep, only=only, epochs=epochs, neurons=neurons, rows=rows,
+                      first_epoch=first_epoch, rank=rank, weight=weight, ridge=ridge, batch=batch)
+        return fold(c, keep=False) if copy else c
 
     def hidden(self, context, queries):
         """The residual stream at every depth, at each position that predicts an answer token, with the context read
